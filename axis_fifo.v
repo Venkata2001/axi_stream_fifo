@@ -1,16 +1,23 @@
 `timescale 1ns / 1ps
 //axi stream fifo implementation
 
-
+`define ASYNC
 //`define KEEP
-//`define USER
+`define USER
 module axis_fifo#(
         parameter  DATA_WIDTH = 32,
         parameter  DATA_DEPTH = 128,
         parameter  USER_WIDTH = 16
 )(
+    `ifdef ASYNC
     input   s_axis_clk,
     input   s_axis_resetn,
+    input   m_axis_clk,
+    input   m_axis_resetn,
+    `else
+    input   s_axis_clk,
+    input   s_axis_resetn,
+    `endif
     input   s_axis_tvalid,
     input   s_axis_tlast,
     input [DATA_WIDTH-1:0] s_axis_tdata,
@@ -67,11 +74,12 @@ module axis_fifo#(
         wire [(DATA_WIDTH+1)-1:0]rd_data_o;
         localparam MEM_DATA_WIDTH = DATA_WIDTH + 1;
     `endif
-    
-    //write logic
-    assign s_axis_tready = (full_w==0) ? 1'b1 : 1'b0;
-    assign wr_en_i = (!full_w && s_axis_tvalid);
-    
+   
+     assign s_axis_tready = (full_w==0) ? 1'b1 : 1'b0;
+     assign wr_en_i = (!full_w && s_axis_tvalid);
+     assign read_req = (!empty_w &&   m_axis_tready);
+     assign rd_en_i = read_req;
+     
     always@(posedge s_axis_clk)begin
         if(!s_axis_resetn)begin
             wr_ptr  <= 0;
@@ -82,24 +90,77 @@ module axis_fifo#(
             end
         end
     end
+     
+    `ifdef ASYNC
+        wire [($clog2(DATA_DEPTH)):0]wr_ptr_gray;
+        wire [($clog2(DATA_DEPTH)):0]rd_ptr_gray;
+        
+        wire [($clog2(DATA_DEPTH)):0]rd_ptr_sft;
+        wire [($clog2(DATA_DEPTH)):0]wr_ptr_sft;
+        //sync
+        (* ASYNC_REG = "TRUE" *)reg [($clog2(DATA_DEPTH)):0] rd_ptr_gray_s0;
+        (* ASYNC_REG = "TRUE" *)reg [($clog2(DATA_DEPTH)):0] rd_ptr_gray_s1;
+        (* ASYNC_REG = "TRUE" *)reg [($clog2(DATA_DEPTH)):0] wr_ptr_gray_s0;
+        (* ASYNC_REG = "TRUE" *)reg [($clog2(DATA_DEPTH)):0] wr_ptr_gray_s1;
+        
+        assign wr_ptr_sft = (wr_ptr >> 1);
+        assign wr_ptr_gray = (wr_ptr_sft ^ wr_ptr);
+        
+        assign rd_ptr_sft = (rd_ptr >> 1);
+        assign rd_ptr_gray = (rd_ptr_sft ^ rd_ptr);
+        
+         //empty condition and sync
+        always@(posedge m_axis_clk)begin
+            if(!m_axis_resetn)begin
+                wr_ptr_gray_s0  <= 0;
+                wr_ptr_gray_s1  <= 0;
+            end
+            else begin
+                wr_ptr_gray_s0 <= wr_ptr_gray;
+                wr_ptr_gray_s1 <= wr_ptr_gray_s0;
+            end
+        end
+        
+        //full condition and sync
+        always@(posedge s_axis_clk)begin
+            if(!s_axis_resetn)begin
+                rd_ptr_gray_s0 <= 0;
+                rd_ptr_gray_s1 <= 0;
+            end
+            else begin
+                rd_ptr_gray_s0 <= rd_ptr_gray;
+                rd_ptr_gray_s1 <= rd_ptr_gray_s0;
+            end
+        end
+
+        always@(posedge m_axis_clk)begin
+            if(!m_axis_resetn)begin
+                rd_ptr <= 0;
+            end
+            else if(read_req)begin
+                rd_ptr <= rd_ptr + 1;
+            end
+        end
+        
+        always @(posedge m_axis_clk) begin
+            if(!m_axis_resetn)
+                m_axis_tvalid <= 0;
+            else if(read_req)
+                m_axis_tvalid <= 1;
+            else if(m_axis_tvalid && m_axis_tready)
+                m_axis_tvalid <= 0;
+        end     
+        
+        assign full_w =  (rd_ptr_gray_s1[($clog2(DATA_DEPTH))] != wr_ptr_gray[($clog2(DATA_DEPTH))]) &&
+                           (rd_ptr_gray_s1[($clog2(DATA_DEPTH))-1] != wr_ptr_gray[($clog2(DATA_DEPTH))-1]) &&
+                           (rd_ptr_gray_s1[($clog2(DATA_DEPTH))-2:0] == wr_ptr_gray[($clog2(DATA_DEPTH))-2:0]);
+        assign empty_w = (wr_ptr_gray_s1 == rd_ptr_gray);
+        assign empty_o  = empty_w;
+        assign full_o   = full_w;
+        
+        
+    `else
     
-    always@(*)begin
-       `ifdef KEEP
-            `ifdef USER
-                wr_data_i  = {s_axis_tuser,s_axis_tkeep,s_axis_tlast,s_axis_tdata};
-            `else
-                wr_data_i  = {s_axis_tkeep,s_axis_tlast,s_axis_tdata};
-            `endif
-       `elsif USER
-            wr_data_i  = {s_axis_tuser,s_axis_tlast,s_axis_tdata};
-       `else
-            wr_data_i  = {s_axis_tlast,s_axis_tdata};
-       `endif
-    end
-    
-    //read logic
-    
-    assign read_req = (!empty_w &&   m_axis_tready);
     always @(posedge s_axis_clk) begin
         if(!s_axis_resetn)
             rd_ptr <= 0;
@@ -116,7 +177,28 @@ module axis_fifo#(
         else if(m_axis_tvalid && m_axis_tready)
             m_axis_tvalid <= 0;
     end
-    assign rd_en_i = read_req;
+    
+    assign full_w = ((wr_ptr[($clog2(DATA_DEPTH))] != rd_ptr[($clog2(DATA_DEPTH))]) &&
+                    (wr_ptr[($clog2(DATA_DEPTH))-1:0] == rd_ptr[($clog2(DATA_DEPTH))-1:0]))? 1'b1:1'b0;
+    assign empty_w = (wr_ptr == rd_ptr)? 1'b1:1'b0;
+    assign full_o = full_w;
+    assign empty_o = empty_w;
+    
+    `endif
+    
+    always@(*)begin
+       `ifdef KEEP
+            `ifdef USER
+                wr_data_i  = {s_axis_tuser,s_axis_tkeep,s_axis_tlast,s_axis_tdata};
+            `else
+                wr_data_i  = {s_axis_tkeep,s_axis_tlast,s_axis_tdata};
+            `endif
+       `elsif USER
+            wr_data_i  = {s_axis_tuser,s_axis_tlast,s_axis_tdata};
+       `else
+            wr_data_i  = {s_axis_tlast,s_axis_tdata};
+       `endif
+    end
     
     always@(*)begin
         `ifdef KEEP
@@ -168,19 +250,15 @@ module axis_fifo#(
         `endif
     end
     
-    assign full_w = ((wr_ptr[($clog2(DATA_DEPTH))] != rd_ptr[($clog2(DATA_DEPTH))]) &&
-                    (wr_ptr[($clog2(DATA_DEPTH))-1:0] == rd_ptr[($clog2(DATA_DEPTH))-1:0]))? 1'b1:1'b0;
-    assign empty_w = (wr_ptr == rd_ptr)? 1'b1:1'b0;
-    assign full_o = full_w;
-    assign empty_o = empty_w;
+
     
     memory#(
         .DATA_WIDTH(MEM_DATA_WIDTH),
         .MEM_DEPTH(DATA_DEPTH)
     )mem(
         `ifdef ASYNC
-        .wr_clk(wr_clk),
-        .rd_clk(rd_clk),
+        .wr_clk(s_axis_clk),
+        .rd_clk(m_axis_clk),
         `else
         .wr_clk(s_axis_clk),
         .rd_clk(s_axis_clk),
